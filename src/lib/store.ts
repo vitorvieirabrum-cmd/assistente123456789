@@ -1,6 +1,9 @@
-import fs from 'fs';
-import path from 'path';
-import { computeFinancialSummary, computeProductMetrics, formatBRL, todayISO } from '../src/lib/accounting';
+import {
+  computeFinancialSummary,
+  computeProductMetrics,
+  formatBRL,
+  todayISO,
+} from './accounting';
 import type {
   ChatMessage,
   ExecutedOperationSummary,
@@ -9,7 +12,7 @@ import type {
   StateResponse,
   Transaction,
   UndoProductDelta,
-} from '../src/types';
+} from '../types';
 
 export interface AiParsedOperation {
   opType: 'PURCHASE_PRODUCT' | 'SELL_PRODUCT' | 'ADJUST_PRODUCT' | 'EXPENSE' | 'INCOME';
@@ -25,10 +28,9 @@ export interface AiParsedOperation {
   date?: string;
 }
 
-const DATA_DIR = path.resolve(process.cwd(), 'data');
-const STORE_PATH = path.join(DATA_DIR, 'ledger-store.json');
+const STORAGE_KEY = 'contaclara_ledger_v1';
 
-function createId(prefix: string): string {
+export function createId(prefix: string): string {
   return `${prefix}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
 }
 
@@ -43,16 +45,17 @@ function emptyState(): LedgerState {
 
 export function loadState(): LedgerState {
   try {
-    if (!fs.existsSync(STORE_PATH)) {
-      return emptyState();
-    }
-    const raw = fs.readFileSync(STORE_PATH, 'utf-8');
+    const raw = window.localStorage.getItem(STORAGE_KEY);
+    if (!raw) return emptyState();
     const parsed = JSON.parse(raw) as Partial<LedgerState>;
     return {
       products: Array.isArray(parsed.products) ? parsed.products : [],
       transactions: Array.isArray(parsed.transactions) ? parsed.transactions : [],
       messages: Array.isArray(parsed.messages) ? parsed.messages : [],
-      undoBatches: parsed.undoBatches && typeof parsed.undoBatches === 'object' ? parsed.undoBatches : {},
+      undoBatches:
+        parsed.undoBatches && typeof parsed.undoBatches === 'object'
+          ? parsed.undoBatches
+          : {},
     };
   } catch {
     return emptyState();
@@ -60,12 +63,11 @@ export function loadState(): LedgerState {
 }
 
 export function saveState(state: LedgerState): void {
-  if (!fs.existsSync(DATA_DIR)) {
-    fs.mkdirSync(DATA_DIR, { recursive: true });
+  try {
+    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+  } catch (err) {
+    console.error('Erro ao salvar estado no localStorage:', err);
   }
-  const tmpPath = `${STORE_PATH}.tmp`;
-  fs.writeFileSync(tmpPath, JSON.stringify(state, null, 2), 'utf-8');
-  fs.renameSync(tmpPath, STORE_PATH);
 }
 
 export function buildStateResponse(state: LedgerState): StateResponse {
@@ -95,7 +97,6 @@ function findProductByName(products: Product[], name?: string): Product | undefi
   const exact = products.find((p) => normalizeName(p.name) === target);
   if (exact) return exact;
 
-  // Fallback partial match for singular/plural variations
   return products.find((p) => {
     const cand = normalizeName(p.name);
     return cand.includes(target) || target.includes(cand);
@@ -288,7 +289,6 @@ export function applyAiOperations(
     } else if (op.opType === 'ADJUST_PRODUCT') {
       const name = op.productName?.trim() || op.description || 'Mercadoria';
       let product = findProductByName(state.products, name);
-      const wasCreated = !product;
       const prevAvgCost = product ? product.avgCost : 0;
       const prevSalePrice = product ? product.salePrice : 0;
       const prevMinStock = product ? product.minStock : 5;
@@ -459,6 +459,183 @@ export function undoOperationBatch(state: LedgerState, batchId: string): boolean
 
   delete state.undoBatches[batchId];
   return true;
+}
+
+export function addManualProduct(
+  state: LedgerState,
+  payload: {
+    name: string;
+    category: string;
+    stockQty: number;
+    minStock: number;
+    avgCost: number;
+    salePrice: number;
+  }
+): LedgerState {
+  const newProduct: Product = {
+    id: createId('prod'),
+    name: payload.name.trim(),
+    category: payload.category.trim() || 'Geral',
+    stockQty: Math.max(0, Number(payload.stockQty ?? 0)),
+    minStock: Math.max(0, Number(payload.minStock ?? 5)),
+    avgCost: Math.max(0, Number(payload.avgCost ?? 0)),
+    salePrice: Math.max(0, Number(payload.salePrice ?? 0)),
+    updatedAt: new Date().toISOString(),
+  };
+  state.products.push(newProduct);
+  saveState(state);
+  return state;
+}
+
+export function updateManualProduct(
+  state: LedgerState,
+  id: string,
+  payload: Partial<Product>
+): LedgerState {
+  const prod = state.products.find((p) => p.id === id);
+  if (!prod) {
+    throw new Error('Produto não encontrado.');
+  }
+  if (payload.name?.trim()) prod.name = payload.name.trim();
+  if (payload.category?.trim()) prod.category = payload.category.trim();
+  if (payload.stockQty !== undefined) prod.stockQty = Math.max(0, Number(payload.stockQty));
+  if (payload.minStock !== undefined) prod.minStock = Math.max(0, Number(payload.minStock));
+  if (payload.avgCost !== undefined) prod.avgCost = Math.max(0, Number(payload.avgCost));
+  if (payload.salePrice !== undefined) prod.salePrice = Math.max(0, Number(payload.salePrice));
+  prod.updatedAt = new Date().toISOString();
+  saveState(state);
+  return state;
+}
+
+export function deleteManualProduct(state: LedgerState, id: string): LedgerState {
+  state.products = state.products.filter((p) => p.id !== id);
+  saveState(state);
+  return state;
+}
+
+export function addManualTransaction(
+  state: LedgerState,
+  body: {
+    type: Transaction['type'];
+    description: string;
+    category?: string;
+    productId?: string;
+    productName?: string;
+    quantity?: number;
+    unitPrice?: number;
+    unitCost?: number;
+    totalAmount?: number;
+    paymentMethod?: string;
+    date?: string;
+  }
+): LedgerState {
+  const now = new Date().toISOString();
+  const txDate = body.date && /^\d{4}-\d{2}-\d{2}$/.test(body.date) ? body.date : todayISO();
+  const qty = Math.max(0, Number(body.quantity ?? 0));
+
+  let product = body.productId
+    ? state.products.find((p) => p.id === body.productId)
+    : body.productName
+    ? state.products.find(
+        (p) => p.name.trim().toLowerCase() === body.productName!.trim().toLowerCase()
+      )
+    : undefined;
+
+  let totalAmount = Math.max(0, Number(body.totalAmount ?? 0));
+  let cogs: number | undefined;
+  let unitCost = body.unitCost !== undefined ? Math.max(0, Number(body.unitCost)) : undefined;
+  let unitPrice = body.unitPrice !== undefined ? Math.max(0, Number(body.unitPrice)) : undefined;
+
+  if (body.type === 'purchase' && (product || body.productName?.trim())) {
+    const effectiveQty = qty > 0 ? qty : 1;
+    const effectiveUnitCost =
+      unitCost !== undefined && unitCost > 0
+        ? unitCost
+        : totalAmount > 0
+        ? totalAmount / effectiveQty
+        : 0;
+    totalAmount = totalAmount > 0 ? totalAmount : effectiveQty * effectiveUnitCost;
+    unitCost = effectiveUnitCost;
+
+    if (!product) {
+      product = {
+        id: createId('prod'),
+        name: body.productName!.trim(),
+        category: body.category?.trim() || 'Geral',
+        stockQty: effectiveQty,
+        minStock: 5,
+        avgCost: effectiveUnitCost,
+        salePrice: unitPrice ?? 0,
+        updatedAt: now,
+      };
+      state.products.push(product);
+    } else {
+      const oldStock = Math.max(0, product.stockQty);
+      if (effectiveUnitCost > 0) {
+        product.avgCost =
+          (oldStock * product.avgCost + effectiveQty * effectiveUnitCost) /
+          (oldStock + effectiveQty);
+      }
+      product.stockQty += effectiveQty;
+      if (unitPrice && unitPrice > 0) product.salePrice = unitPrice;
+      product.updatedAt = now;
+    }
+  } else if (body.type === 'sale' && product) {
+    const effectiveQty = qty > 0 ? qty : 1;
+    const effectiveUnitPrice =
+      unitPrice !== undefined && unitPrice > 0
+        ? unitPrice
+        : totalAmount > 0
+        ? totalAmount / effectiveQty
+        : product.salePrice;
+    totalAmount = totalAmount > 0 ? totalAmount : effectiveQty * effectiveUnitPrice;
+    unitPrice = effectiveUnitPrice;
+    unitCost = product.avgCost;
+    cogs = effectiveQty * product.avgCost;
+    product.stockQty = Math.max(0, product.stockQty - effectiveQty);
+    product.updatedAt = now;
+  }
+
+  const tx: Transaction = {
+    id: createId('tx'),
+    date: txDate,
+    createdAt: now,
+    type: body.type,
+    description: body.description.trim(),
+    category: body.category?.trim() || product?.category || 'Geral',
+    productId: product?.id,
+    productName: product?.name || body.productName,
+    quantity: qty > 0 ? qty : undefined,
+    unitPrice,
+    unitCost,
+    totalAmount,
+    cogs,
+    paymentMethod: body.paymentMethod,
+  };
+
+  state.transactions.unshift(tx);
+  saveState(state);
+  return state;
+}
+
+export function deleteManualTransaction(state: LedgerState, id: string): LedgerState {
+  const tx = state.transactions.find((t) => t.id === id);
+  if (!tx) return state;
+
+  if (tx.productId && tx.quantity) {
+    const prod = state.products.find((p) => p.id === tx.productId);
+    if (prod) {
+      if (tx.type === 'sale') {
+        prod.stockQty += tx.quantity;
+      } else if (tx.type === 'purchase') {
+        prod.stockQty = Math.max(0, prod.stockQty - tx.quantity);
+      }
+      prod.updatedAt = new Date().toISOString();
+    }
+  }
+  state.transactions = state.transactions.filter((t) => t.id !== id);
+  saveState(state);
+  return state;
 }
 
 export function seedExampleStore(): LedgerState {

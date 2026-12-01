@@ -1,21 +1,21 @@
 import { GoogleGenAI, Type } from '@google/genai';
-import { computeFinancialSummary, computeProductMetrics, formatBRL, todayISO } from '../src/lib/accounting';
-import type { ExecutiveAnalysis, LedgerState } from '../src/types';
+import {
+  computeFinancialSummary,
+  computeProductMetrics,
+  formatBRL,
+  todayISO,
+} from './accounting';
+import type { ExecutiveAnalysis, LedgerState } from '../types';
 import type { AiParsedOperation } from './store';
 
 function getAiClient(): GoogleGenAI {
-  const apiKey = process.env.GEMINI_API_KEY;
+  const apiKey = import.meta.env.VITE_GEMINI_API_KEY;
   if (!apiKey) {
-    throw new Error('GEMINI_API_KEY não configurada no ambiente do servidor.');
+    throw new Error(
+      'Chave VITE_GEMINI_API_KEY não configurada. Defina VITE_GEMINI_API_KEY no arquivo .env (local) ou nas Environment Variables da Vercel.'
+    );
   }
-  return new GoogleGenAI({
-    apiKey,
-    httpOptions: {
-      headers: {
-        'User-Agent': 'aistudio-build',
-      },
-    },
-  });
+  return new GoogleGenAI({ apiKey });
 }
 
 export interface ChatAiResult {
