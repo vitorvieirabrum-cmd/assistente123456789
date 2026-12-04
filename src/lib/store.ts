@@ -1,32 +1,14 @@
 import {
   computeFinancialSummary,
   computeProductMetrics,
-  formatBRL,
   todayISO,
 } from './accounting';
 import type {
-  ChatMessage,
-  ExecutedOperationSummary,
   LedgerState,
   Product,
   StateResponse,
   Transaction,
-  UndoProductDelta,
 } from '../types';
-
-export interface AiParsedOperation {
-  opType: 'PURCHASE_PRODUCT' | 'SELL_PRODUCT' | 'ADJUST_PRODUCT' | 'EXPENSE' | 'INCOME';
-  productName?: string;
-  category?: string;
-  quantity?: number;
-  unitCost?: number;
-  unitPrice?: number;
-  minStock?: number;
-  totalAmount?: number;
-  description: string;
-  paymentMethod?: string;
-  date?: string;
-}
 
 const STORAGE_KEY = 'contaclara_ledger_v1';
 
@@ -38,8 +20,6 @@ function emptyState(): LedgerState {
   return {
     products: [],
     transactions: [],
-    messages: [],
-    undoBatches: {},
   };
 }
 
@@ -51,11 +31,6 @@ export function loadState(): LedgerState {
     return {
       products: Array.isArray(parsed.products) ? parsed.products : [],
       transactions: Array.isArray(parsed.transactions) ? parsed.transactions : [],
-      messages: Array.isArray(parsed.messages) ? parsed.messages : [],
-      undoBatches:
-        parsed.undoBatches && typeof parsed.undoBatches === 'object'
-          ? parsed.undoBatches
-          : {},
     };
   } catch {
     return emptyState();
@@ -71,394 +46,13 @@ export function saveState(state: LedgerState): void {
 }
 
 export function buildStateResponse(state: LedgerState): StateResponse {
-  const { undoBatches: _omit, ...publicState } = state;
   const summary = computeFinancialSummary(state.products, state.transactions);
   const productMetrics = computeProductMetrics(state.products, state.transactions);
   return {
-    state: publicState,
+    state,
     summary,
     productMetrics,
   };
-}
-
-function normalizeName(name: string): string {
-  return name
-    .trim()
-    .toLowerCase()
-    .normalize('NFD')
-    .replace(/[\u0300-\u036f]/g, '');
-}
-
-function findProductByName(products: Product[], name?: string): Product | undefined {
-  if (!name) return undefined;
-  const target = normalizeName(name);
-  if (!target) return undefined;
-
-  const exact = products.find((p) => normalizeName(p.name) === target);
-  if (exact) return exact;
-
-  return products.find((p) => {
-    const cand = normalizeName(p.name);
-    return cand.includes(target) || target.includes(cand);
-  });
-}
-
-export function applyAiOperations(
-  state: LedgerState,
-  operations: AiParsedOperation[],
-  batchId: string
-): ExecutedOperationSummary[] {
-  const summaries: ExecutedOperationSummary[] = [];
-  const transactionIds: string[] = [];
-  const productDeltas: UndoProductDelta[] = [];
-  const now = new Date().toISOString();
-
-  for (const op of operations) {
-    const txDate = op.date && /^\d{4}-\d{2}-\d{2}$/.test(op.date) ? op.date : todayISO();
-
-    if (op.opType === 'PURCHASE_PRODUCT') {
-      const name = op.productName?.trim() || op.description || 'Mercadoria';
-      const qty = Math.max(0, Number(op.quantity ?? 1));
-      let unitCost = Number(op.unitCost ?? 0);
-      const totalAmount =
-        op.totalAmount !== undefined && op.totalAmount > 0
-          ? Number(op.totalAmount)
-          : qty * unitCost;
-      if (unitCost <= 0 && qty > 0 && totalAmount > 0) {
-        unitCost = totalAmount / qty;
-      }
-
-      let product = findProductByName(state.products, name);
-      const wasCreated = !product;
-      const prevAvgCost = product ? product.avgCost : 0;
-      const prevSalePrice = product ? product.salePrice : 0;
-      const prevMinStock = product ? product.minStock : 5;
-      const prevCategory = product ? product.category : op.category?.trim() || 'Geral';
-
-      if (!product) {
-        product = {
-          id: createId('prod'),
-          name,
-          category: op.category?.trim() || 'Geral',
-          stockQty: 0,
-          minStock: op.minStock !== undefined && op.minStock >= 0 ? Number(op.minStock) : 5,
-          avgCost: unitCost,
-          salePrice: op.unitPrice !== undefined && op.unitPrice > 0 ? Number(op.unitPrice) : 0,
-          updatedAt: now,
-        };
-        state.products.push(product);
-      } else {
-        const oldStock = Math.max(0, product.stockQty);
-        if (qty > 0 && unitCost > 0) {
-          const totalCostPool = oldStock * product.avgCost + qty * unitCost;
-          product.avgCost = totalCostPool / (oldStock + qty);
-        }
-        if (op.unitPrice !== undefined && op.unitPrice > 0) {
-          product.salePrice = Number(op.unitPrice);
-        }
-        if (op.category?.trim()) {
-          product.category = op.category.trim();
-        }
-        if (op.minStock !== undefined && op.minStock >= 0) {
-          product.minStock = Number(op.minStock);
-        }
-        product.updatedAt = now;
-      }
-
-      product.stockQty += qty;
-
-      productDeltas.push({
-        productId: product.id,
-        wasCreated,
-        deltaQty: qty,
-        prevAvgCost,
-        prevSalePrice,
-        prevMinStock,
-        prevCategory,
-      });
-
-      const tx: Transaction = {
-        id: createId('tx'),
-        date: txDate,
-        createdAt: now,
-        type: 'purchase',
-        description: op.description || `Compra de ${qty}x ${product.name}`,
-        category: product.category,
-        productId: product.id,
-        productName: product.name,
-        quantity: qty,
-        unitCost,
-        totalAmount,
-        paymentMethod: op.paymentMethod,
-        batchId,
-      };
-      state.transactions.unshift(tx);
-      transactionIds.push(tx.id);
-
-      summaries.push({
-        opType: 'PURCHASE_PRODUCT',
-        label: `Entrada de estoque · ${product.name}`,
-        detail: `+${qty} un. (custo ${formatBRL(unitCost)}/un.)`,
-        amount: totalAmount,
-        impactSign: 'negative',
-      });
-    } else if (op.opType === 'SELL_PRODUCT') {
-      const name = op.productName?.trim() || op.description || 'Mercadoria';
-      const qty = Math.max(0, Number(op.quantity ?? 1));
-      let product = findProductByName(state.products, name);
-      const wasCreated = !product;
-      const prevAvgCost = product ? product.avgCost : 0;
-      const prevSalePrice = product ? product.salePrice : 0;
-      const prevMinStock = product ? product.minStock : 5;
-      const prevCategory = product ? product.category : op.category?.trim() || 'Geral';
-
-      let unitPrice = Number(op.unitPrice ?? 0);
-      if (unitPrice <= 0 && op.totalAmount && qty > 0) {
-        unitPrice = Number(op.totalAmount) / qty;
-      }
-      if (unitPrice <= 0 && product && product.salePrice > 0) {
-        unitPrice = product.salePrice;
-      }
-
-      const totalAmount =
-        op.totalAmount !== undefined && op.totalAmount > 0
-          ? Number(op.totalAmount)
-          : qty * unitPrice;
-
-      if (!product) {
-        product = {
-          id: createId('prod'),
-          name,
-          category: op.category?.trim() || 'Geral',
-          stockQty: 0,
-          minStock: 5,
-          avgCost: Number(op.unitCost ?? 0),
-          salePrice: unitPrice,
-          updatedAt: now,
-        };
-        state.products.push(product);
-      } else {
-        if (unitPrice > 0 && product.salePrice <= 0) {
-          product.salePrice = unitPrice;
-        }
-        product.updatedAt = now;
-      }
-
-      const previousStock = product.stockQty;
-      product.stockQty = Math.max(0, product.stockQty - qty);
-      const actualDelta = product.stockQty - previousStock;
-
-      productDeltas.push({
-        productId: product.id,
-        wasCreated,
-        deltaQty: actualDelta,
-        prevAvgCost,
-        prevSalePrice,
-        prevMinStock,
-        prevCategory,
-      });
-
-      const cogs = qty * product.avgCost;
-      const tx: Transaction = {
-        id: createId('tx'),
-        date: txDate,
-        createdAt: now,
-        type: 'sale',
-        description: op.description || `Venda de ${qty}x ${product.name}`,
-        category: product.category,
-        productId: product.id,
-        productName: product.name,
-        quantity: qty,
-        unitPrice,
-        unitCost: product.avgCost,
-        totalAmount,
-        cogs,
-        paymentMethod: op.paymentMethod,
-        batchId,
-      };
-      state.transactions.unshift(tx);
-      transactionIds.push(tx.id);
-
-      summaries.push({
-        opType: 'SELL_PRODUCT',
-        label: `Venda · ${product.name}`,
-        detail: `-${qty} un. a ${formatBRL(unitPrice)}/un. (lucro ${formatBRL(totalAmount - cogs)})`,
-        amount: totalAmount,
-        impactSign: 'positive',
-      });
-    } else if (op.opType === 'ADJUST_PRODUCT') {
-      const name = op.productName?.trim() || op.description || 'Mercadoria';
-      let product = findProductByName(state.products, name);
-      const prevAvgCost = product ? product.avgCost : 0;
-      const prevSalePrice = product ? product.salePrice : 0;
-      const prevMinStock = product ? product.minStock : 5;
-      const prevCategory = product ? product.category : op.category?.trim() || 'Geral';
-
-      if (!product) {
-        product = {
-          id: createId('prod'),
-          name,
-          category: op.category?.trim() || 'Geral',
-          stockQty: Math.max(0, Number(op.quantity ?? 0)),
-          minStock: op.minStock !== undefined ? Number(op.minStock) : 5,
-          avgCost: Number(op.unitCost ?? 0),
-          salePrice: Number(op.unitPrice ?? 0),
-          updatedAt: now,
-        };
-        state.products.push(product);
-        productDeltas.push({
-          productId: product.id,
-          wasCreated: true,
-          deltaQty: product.stockQty,
-          prevAvgCost,
-          prevSalePrice,
-          prevMinStock,
-          prevCategory,
-        });
-      } else {
-        const oldQty = product.stockQty;
-        if (op.quantity !== undefined && op.quantity !== null) {
-          product.stockQty = Math.max(0, Number(op.quantity));
-        }
-        if (op.unitCost !== undefined && op.unitCost > 0) {
-          product.avgCost = Number(op.unitCost);
-        }
-        if (op.unitPrice !== undefined && op.unitPrice > 0) {
-          product.salePrice = Number(op.unitPrice);
-        }
-        if (op.minStock !== undefined && op.minStock >= 0) {
-          product.minStock = Number(op.minStock);
-        }
-        if (op.category?.trim()) {
-          product.category = op.category.trim();
-        }
-        product.updatedAt = now;
-        productDeltas.push({
-          productId: product.id,
-          wasCreated: false,
-          deltaQty: product.stockQty - oldQty,
-          prevAvgCost,
-          prevSalePrice,
-          prevMinStock,
-          prevCategory,
-        });
-      }
-
-      const tx: Transaction = {
-        id: createId('tx'),
-        date: txDate,
-        createdAt: now,
-        type: 'adjustment',
-        description: op.description || `Ajuste de cadastro/estoque · ${product.name}`,
-        category: product.category,
-        productId: product.id,
-        productName: product.name,
-        quantity: product.stockQty,
-        totalAmount: 0,
-        batchId,
-      };
-      state.transactions.unshift(tx);
-      transactionIds.push(tx.id);
-
-      summaries.push({
-        opType: 'ADJUST_PRODUCT',
-        label: `Cadastro atualizado · ${product.name}`,
-        detail: `Estoque: ${product.stockQty} un. · Venda: ${formatBRL(product.salePrice)}`,
-        impactSign: 'neutral',
-      });
-    } else if (op.opType === 'EXPENSE') {
-      const amount = Math.max(0, Number(op.totalAmount ?? 0));
-      const tx: Transaction = {
-        id: createId('tx'),
-        date: txDate,
-        createdAt: now,
-        type: 'expense',
-        description: op.description || 'Despesa operacional',
-        category: op.category?.trim() || 'Despesas Gerais',
-        totalAmount: amount,
-        paymentMethod: op.paymentMethod,
-        batchId,
-      };
-      state.transactions.unshift(tx);
-      transactionIds.push(tx.id);
-
-      summaries.push({
-        opType: 'EXPENSE',
-        label: `Despesa · ${tx.category}`,
-        detail: tx.description,
-        amount,
-        impactSign: 'negative',
-      });
-    } else if (op.opType === 'INCOME') {
-      const amount = Math.max(0, Number(op.totalAmount ?? 0));
-      const tx: Transaction = {
-        id: createId('tx'),
-        date: txDate,
-        createdAt: now,
-        type: 'income',
-        description: op.description || 'Entrada financeira',
-        category: op.category?.trim() || 'Outras Receitas',
-        totalAmount: amount,
-        paymentMethod: op.paymentMethod,
-        batchId,
-      };
-      state.transactions.unshift(tx);
-      transactionIds.push(tx.id);
-
-      summaries.push({
-        opType: 'INCOME',
-        label: `Entrada · ${tx.category}`,
-        detail: tx.description,
-        amount,
-        impactSign: 'positive',
-      });
-    }
-  }
-
-  if (transactionIds.length > 0 || productDeltas.length > 0) {
-    state.undoBatches[batchId] = {
-      batchId,
-      transactionIds,
-      productDeltas,
-    };
-  }
-
-  return summaries;
-}
-
-export function undoOperationBatch(state: LedgerState, batchId: string): boolean {
-  const batch = state.undoBatches[batchId];
-  if (!batch) return false;
-
-  const txIdSet = new Set(batch.transactionIds);
-  state.transactions = state.transactions.filter((tx) => !txIdSet.has(tx.id));
-
-  for (let i = batch.productDeltas.length - 1; i >= 0; i -= 1) {
-    const delta = batch.productDeltas[i];
-    const idx = state.products.findIndex((p) => p.id === delta.productId);
-    if (idx === -1) continue;
-
-    const hasOtherTx = state.transactions.some((tx) => tx.productId === delta.productId);
-    if (delta.wasCreated && !hasOtherTx) {
-      state.products.splice(idx, 1);
-    } else {
-      const prod = state.products[idx];
-      prod.stockQty = Math.max(0, prod.stockQty - delta.deltaQty);
-      prod.avgCost = delta.prevAvgCost;
-      prod.salePrice = delta.prevSalePrice;
-      prod.minStock = delta.prevMinStock;
-      prod.category = delta.prevCategory;
-      prod.updatedAt = new Date().toISOString();
-    }
-  }
-
-  const msg = state.messages.find((m) => m.batchId === batchId);
-  if (msg) {
-    msg.undone = true;
-  }
-
-  delete state.undoBatches[batchId];
-  return true;
 }
 
 export function addManualProduct(
@@ -837,21 +431,9 @@ export function seedExampleStore(): LedgerState {
     },
   ];
 
-  const messages: ChatMessage[] = [
-    {
-      id: createId('msg'),
-      role: 'assistant',
-      content:
-        'Carreguei uma loja de exemplo com 4 mercadorias, compras de reposição, vendas e despesas operacionais. Você já pode conversar comigo para registrar novas vendas, compras, gastos ou perguntar sobre suas margens e estoque.',
-      createdAt: now,
-    },
-  ];
-
   const state: LedgerState = {
     products,
     transactions,
-    messages,
-    undoBatches: {},
   };
 
   saveState(state);

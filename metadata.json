@@ -1,6 +1,6 @@
 {
-  "name": "ContaClara — Gestão Financeira & Estoque com IA",
-  "description": "Gerenciador financeiro e de mercadorias com inteligência artificial conversacional para controlar entradas, gastos, estoque e margens de lucro.",
+  "name": "ContaClara — Gestão Financeira & Estoque",
+  "description": "Sistema responsivo de gestão financeira, controle de mercadorias, estoque e margens de lucro.",
   "requestFramePermissions": [],
-  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+  "majorCapabilities": []
 }

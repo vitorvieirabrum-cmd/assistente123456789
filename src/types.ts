@@ -26,51 +26,13 @@ export interface Transaction {
   unitPrice?: number;
   unitCost?: number;
   totalAmount: number;
-  cogs?: number; // Cost of goods sold recorded at time of sale
+  cogs?: number; // Custo das mercadorias vendidas apurado na venda
   paymentMethod?: string;
-  batchId?: string;
-}
-
-export interface ExecutedOperationSummary {
-  opType: 'PURCHASE_PRODUCT' | 'SELL_PRODUCT' | 'ADJUST_PRODUCT' | 'EXPENSE' | 'INCOME';
-  label: string;
-  detail: string;
-  amount?: number;
-  impactSign: 'positive' | 'negative' | 'neutral';
-}
-
-export interface ChatMessage {
-  id: string;
-  role: 'user' | 'assistant';
-  content: string;
-  createdAt: string;
-  imagePreview?: string;
-  operations?: ExecutedOperationSummary[];
-  batchId?: string;
-  undone?: boolean;
-}
-
-export interface UndoProductDelta {
-  productId: string;
-  wasCreated: boolean;
-  deltaQty: number;
-  prevAvgCost: number;
-  prevSalePrice: number;
-  prevMinStock: number;
-  prevCategory: string;
-}
-
-export interface UndoBatch {
-  batchId: string;
-  transactionIds: string[];
-  productDeltas: UndoProductDelta[];
 }
 
 export interface LedgerState {
   products: Product[];
   transactions: Transaction[];
-  messages: ChatMessage[];
-  undoBatches: Record<string, UndoBatch>;
 }
 
 export interface ProductMetrics {
@@ -121,17 +83,8 @@ export interface FinancialSummary {
   expensesCount: number;
 }
 
-export interface ExecutiveAnalysis {
-  headline: string;
-  summary: string;
-  highlights: string[];
-  risks: string[];
-  recommendations: string[];
-  generatedAt: string;
-}
-
 export interface StateResponse {
-  state: Omit<LedgerState, 'undoBatches'>;
+  state: LedgerState;
   summary: FinancialSummary;
   productMetrics: ProductMetrics[];
 }
